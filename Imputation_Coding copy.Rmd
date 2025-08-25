@@ -1,0 +1,1808 @@
+---
+title: "Imputation"
+author: "MurphyMi"
+date: "2025-08-06"
+output: html_document
+---
+
+## 0 Prep
+
+### 0.1 Packages Installing
+
+```{r Prep}
+# Define the uninstalled packages
+pkgs <- c(
+  "dplyr","robustbase","stats","haven",
+  "ggplot2","tidyr","naniar","purrr",
+  "missForest","mice","softImpute",
+  "VIM","scales","Metrics","entropy",
+  "randomForest","writexl","tidyverse",
+  "readxl","patchwork","RColorBrewer"
+)
+# install and library packages
+for (pkg in pkgs) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, dependencies = TRUE)
+  }
+  library(pkg, character.only = TRUE)
+}
+```
+
+### 0.2 Workflow Illustration
+
+![](images/流程图.png)
+
+## 1 Data Filtering
+
+### 1.1 CFPS Raw Dataset
+
+```{r CFPS}
+# Rawdata from CFPS 2022
+file_path <- "/Users/golfmi/Desktop/Data base/CFPS/2022 CFPS/CFPS2022Stata/数据/cfps2022famecon_202410.dta"
+file_path1 <- "/Users/golfmi/Desktop/Data base/CFPS/2022 CFPS/CFPS2022Stata/数据/cfps2022person_202410.dta"
+file_path2 <- "/Users/golfmi/Desktop/Data base/CFPS/2022 CFPS/CFPS2022Stata/数据/cfps2022famconf_202410.dta"
+cfps_data_familyincome <- read_dta(file_path)
+cfps_data_personincome <- read_dta(file_path1)
+cfps_data_familyconf <- read_dta(file_path2)
+```
+
+### 1.2 `df` \<- Original Dataset with Variables of Interest
+
+```{r df}
+df <- cfps_data_familyconf %>%
+  # Step 1: Select key variables and apply initial filters
+  select(
+    fid22, pid, pid_f, pid_m, fid_urban22,     # IDs and region
+    tb2_a_p, tb1y_a_p,                         # Gender, birth year
+    tb4_a22_p, tb4_a22_f, tb4_a22_m            # Education: self and parents
+  ) %>%
+  filter(
+    fid_urban22 >= 0,
+    tb2_a_p      >= 0,
+    tb1y_a_p     >= 0,
+    tb4_a22_p    >= 0
+  ) %>%
+
+  # Step 2: Rename variables to standardized names
+  rename(
+    urban   = fid_urban22,
+    gender  = tb2_a_p,
+    birth   = tb1y_a_p,
+    edu_id  = tb4_a22_p,
+    edu_fa  = tb4_a22_f,
+    edu_ma  = tb4_a22_m
+  ) %>%
+
+  # Step 3: Treat education value of 10 as missing (recode to 0 = "no schooling")
+  mutate(across(c(edu_id, edu_fa, edu_ma), ~ if_else(.x == 10, 0L, .x))) %>%
+
+  # Step 4: Join individual income and occupational prestige
+  left_join(
+    cfps_data_personincome %>%
+      select(pid, wage_c = emp_income, SIOPS_c = qg303code_siops),
+    by = "pid"
+  ) %>%
+
+  # Step 5: Join parents' occupational prestige
+  left_join(
+    cfps_data_personincome %>%
+      select(pid_f = pid, SIOPS_f = qg303code_siops),
+    by = "pid_f"
+  ) %>%
+  left_join(
+    cfps_data_personincome %>%
+      select(pid_m = pid, SIOPS_m = qg303code_siops),
+    by = "pid_m"
+  ) %>%
+
+  # Step 6: Join family income
+  left_join(
+    cfps_data_familyincome %>%
+      select(fid22, income_fam = finc),
+    by = "fid22"
+  ) %>%
+
+  # Step 7: Construct final variables
+  mutate(
+    age_c   = 2022 - birth,  # Age of child
+    educ_c  = edu_id,        # Education of child
+    educ_p  = pmax(edu_fa, edu_ma, na.rm = TRUE), # Highest parental education
+    O_c     = SIOPS_c,       # Child's occupational prestige
+    O_p     = pmax(SIOPS_f, SIOPS_m, na.rm = TRUE), # Highest parental prestige
+    LogY_c  = log(if_else(wage_c > 0, wage_c, NA_real_)),     # Log(child income)
+    LogY_p  = log(if_else(income_fam > 0, income_fam, NA_real_)) # Log(parental income)
+  ) %>%
+
+  # Step 8: Filter for reasonable age range and clean negative values
+  filter(age_c >= 16, age_c <= 70) %>%
+  mutate(across(where(is.numeric), ~ if_else(.x < 0, NA_real_, .x))) %>%
+
+  # Step 9: Final variable selection
+  select(
+    pid, educ_c, educ_p, O_c, O_p,
+    LogY_c, LogY_p, urban, gender, age_c
+  )
+```
+
+### 1.3 Plot of Missing Matrix
+
+```{r Miss_Polt}
+# Step 1: Specify target variables for missingness visualization
+vars_miss <- c("educ_c", "O_c", "LogY_c", "educ_p", "O_p", "LogY_p")
+
+# Step 2: Create missingness matrix plot
+p <- vis_miss(df[, vars_miss], cluster = FALSE) +
+  scale_fill_manual(
+    values = c("FALSE" = "grey85", "TRUE" = "#660874"),  # Grey = Observed, Purple = Missing
+    labels = c("Observed", "Missing"),
+    name = NULL
+  ) +
+  labs(title = "Missing Data Matrix") +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title      = element_text(size = 16, face = "bold"),
+    panel.grid      = element_blank(),
+    axis.text.y     = element_blank(),
+    axis.ticks.y    = element_blank(),
+    legend.position = "bottom"
+  )
+
+# Step 3: Print the plot
+print(p)
+```
+
+### 1.4 `D_CFPS_full` \<- Listwise Deletion
+
+-   As the basis of artificially missing
+
+-   Use as the "Ground Truth" or "Golden Standard"
+
+```{r CFPS_full}
+# D_CFPS_full
+D_CFPS_full <- df %>%
+  filter(
+    !is.na(educ_c), !is.na(O_c), 
+    !is.na(LogY_c),
+    !is.na(educ_p), !is.na(O_p),  
+    !is.na(LogY_p)
+  ) 
+```
+
+## 2 Missing Mechanism
+
+### 2.1 Missing Percentage Function
+
+This independent function is design to adjust the missing rate witn more convenience (But manually)
+
+```{r missing_function}
+# ---- Independent function for controlling missing rate ----
+# Simply change the return value to adjust the missing rate (e.g., 0.1 for 10%)
+get_missing_pct <- function() {
+  # Currently set to 50% missing rate
+  return(0.5)
+}
+```
+
+### 2.2 MCAR Missing Mechanisms
+
+```{r MCAR_missing}
+# Step 1: Set random seed for reproducibility
+set.seed(2025)
+
+# Step 2: Copy the original complete dataset
+D_CFPS_obs_MCAR <- D_CFPS_full
+
+# Step 3: Define total number of rows and missing count
+n_total   <- nrow(D_CFPS_obs_MCAR)
+pct       <- get_missing_pct()                     # Unified missing rate
+n_miss    <- floor(pct * n_total)                  # Number of rows to mask
+
+# Step 4: Randomly assign missing values (MCAR)
+# For LogY_c
+miss_idx_LogY <- sample(n_total, n_miss, replace = FALSE)
+D_CFPS_obs_MCAR$LogY_c[miss_idx_LogY] <- NA
+
+# For O_c
+miss_idx_O <- sample(n_total, n_miss, replace = FALSE)
+D_CFPS_obs_MCAR$O_c[miss_idx_O] <- NA
+
+# Step 5: Print actual missing rates
+cat("MCAR Missing Rate Check:\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_obs_MCAR$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_obs_MCAR$O_c)),    3), "\n")
+```
+
+### 2.3 MAR Missing Mechanisms
+
+```{r MAR_missing}
+# Step 1: Set random seed for reproducibility
+set.seed(2025)
+
+# Step 2: Copy and standardize covariates
+D_tmp <- D_CFPS_full %>%
+  mutate(
+    z_educ     = as.numeric(scale(educ_c)),   # Child's education
+    z_faminc   = as.numeric(scale(LogY_p)),   # Parental (log) income
+    z_logy_c   = as.numeric(scale(LogY_c))    # Child's (log) income
+  )
+
+# Step 3: Specify MAR missing model coefficients
+# For LogY_c: lower education & lower family income → higher missing prob
+b1_L <- -0.4  # educ_c
+b2_L <- -0.4  # LogY_p
+
+# For O_c: lower LogY_c, lower education, lower family income → higher missing prob
+b1_O <- -0.3  # LogY_c
+b2_O <- -0.3  # educ_c
+b3_O <- -0.3  # LogY_p
+
+# Step 4: Calibrate intercepts (a_L, a_O) to match expected missing rate
+p_target <- get_missing_pct()
+mean_z_educ   <- mean(D_tmp$z_educ,   na.rm = TRUE)
+mean_z_faminc <- mean(D_tmp$z_faminc, na.rm = TRUE)
+mean_z_logy   <- mean(D_tmp$z_logy_c, na.rm = TRUE)
+
+a_L <- qlogis(p_target) - (b1_L * mean_z_educ + b2_L * mean_z_faminc)
+a_O <- qlogis(p_target) - (b1_O * mean_z_logy + b2_O * mean_z_educ + b3_O * mean_z_faminc)
+
+# Step 5: Simulate missingness under MAR
+D_CFPS_obs_MAR <- D_tmp %>%
+  mutate(
+    # Missingness for LogY_c
+    linp_L   = a_L + b1_L * z_educ + b2_L * z_faminc,
+    pmiss_L  = plogis(linp_L),
+    LogY_c   = ifelse(runif(n()) < pmiss_L, NA, LogY_c),
+
+    # Missingness for O_c
+    linp_O   = a_O + b1_O * z_logy_c + b2_O * z_educ + b3_O * z_faminc,
+    pmiss_O  = plogis(linp_O),
+    O_c      = ifelse(runif(n()) < pmiss_O, NA, O_c)
+  ) %>%
+  # Remove temporary variables
+  select(-z_educ, -z_faminc, -z_logy_c, -linp_L, -pmiss_L, -linp_O, -pmiss_O)
+
+# Step 6: Report actual missing rates
+cat("MAR Missing Rate Check:\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_obs_MAR$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_obs_MAR$O_c)),    3), "\n")
+```
+
+### 2.4 MNAR Missing Mechanisms
+
+```{r MNAR_missing}
+# Step 1: Set random seed for reproducibility
+set.seed(2025)
+
+# Step 2: Standardize variables and compute 'extremeness' as squared z-scores
+D_tmp <- D_CFPS_full %>%
+  mutate(
+    z_LogY   = as.numeric(scale(LogY_c)),      # Standardized log income (child)
+    z_O      = as.numeric(scale(O_c)),         # Standardized occupational prestige (child)
+    ext_LogY = z_LogY^2,                       # Extremeness of LogY_c
+    ext_O    = z_O^2                           # Extremeness of O_c
+  )
+
+# Step 3: Set a common slope for both missingness functions
+b <- 1
+
+# Step 4: Calibrate intercepts so that average missingness ≈ target rate
+pct <- get_missing_pct()  # e.g., 0.2
+
+a_LogY <- uniroot(
+  f = function(a) mean(plogis(a + b * D_tmp$ext_LogY)) - pct,
+  interval = c(-10, 10)
+)$root
+
+a_O <- uniroot(
+  f = function(a) mean(plogis(a + b * D_tmp$ext_O)) - pct,
+  interval = c(-10, 10)
+)$root
+
+# Step 5: Introduce missingness based on probabilistic mechanisms
+D_CFPS_obs_MNAR <- D_tmp %>%
+  mutate(
+    p_miss_LogY = plogis(a_LogY + b * ext_LogY),
+    p_miss_O    = plogis(a_O    + b * ext_O),
+    LogY_c = ifelse(runif(n()) < p_miss_LogY, NA, LogY_c),
+    O_c     = ifelse(runif(n()) < p_miss_O,    NA, O_c)
+  ) %>%
+  select(-z_LogY, -z_O, -ext_LogY, -ext_O, -p_miss_LogY, -p_miss_O)
+
+# Step 6: Print actual missingness rates
+cat("MNAR Nissing Rate Check:\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_obs_MNAR$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_obs_MNAR$O_c)),    3), "\n")
+```
+
+## 3 Imputation - Training Layer
+
+### 3.1 Under MCAR
+
+#### 3.1.1 Mean Imp - MCAR_Imp1
+
+```{r MCAR_imp1}
+# Step 1: Calculate means for imputation
+mean_LogY <- mean(D_CFPS_obs_MCAR$LogY_c, na.rm = TRUE)
+mean_O    <- mean(D_CFPS_obs_MCAR$O_c,    na.rm = TRUE)
+
+# Step 2: Apply mean imputation
+D_CFPS_MCAR_imp1 <- D_CFPS_obs_MCAR %>%
+  mutate(
+    LogY_c = if_else(is.na(LogY_c), mean_LogY, LogY_c),
+    O_c    = if_else(is.na(O_c),    mean_O,    O_c)
+  )
+
+# Step 3: Check if any missing values remain
+cat("Post-imputation missing rates (MCAR_Imp1 - Mean Imputation):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MCAR_imp1$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MCAR_imp1$O_c)),    3), "\n")
+```
+
+#### 3.1.2 Reg Imp - MCAR_Imp2
+
+```{r MCAR_imp2}
+# Step 1: Fit regression model for LogY_c using fully observed covariates
+fit_LogY <- lm(
+  LogY_c ~ educ_c + LogY_p + age_c + gender,
+  data      = D_CFPS_obs_MCAR,
+  na.action = na.exclude
+)
+
+# Step 2: Impute missing LogY_c using model predictions
+D_CFPS_MCAR_imp2 <- D_CFPS_obs_MCAR %>%
+  mutate(
+    LogY_c = if_else(
+      is.na(LogY_c),
+      predict(fit_LogY, newdata = .),
+      LogY_c
+    )
+  )
+
+# Step 3: Fit regression model for O_c using imputed LogY_c
+fit_O <- lm(
+  O_c ~ educ_c + LogY_c + LogY_p + gender,
+  data      = D_CFPS_MCAR_imp2,
+  na.action = na.exclude
+)
+
+# Step 4: Impute missing O_c using model predictions
+D_CFPS_MCAR_imp2 <- D_CFPS_MCAR_imp2 %>%
+  mutate(
+    O_c = if_else(
+      is.na(O_c),
+      predict(fit_O, newdata = .),
+      O_c
+    )
+  )
+
+# Step 5: Verify that no missing values remain
+cat("Post-imputation missing rates (MCAR_Imp2 - Regression):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MCAR_imp2$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MCAR_imp2$O_c)),    3), "\n")
+```
+
+#### 3.1.3 kNN Imp - MCAR_Imp3
+
+```{r MCAR_imp3}
+# Step 1: Record original missing positions
+miss_LogY <- is.na(D_CFPS_obs_MCAR$LogY_c)
+miss_O    <- is.na(D_CFPS_obs_MCAR$O_c)
+
+# Step 2: First-step kNN imputation for LogY_c using fully observed predictors
+kNN_step1 <- kNN(
+  data     = D_CFPS_obs_MCAR,
+  variable = "LogY_c",
+  k        = 16,
+  dist_var = c("educ_c", "LogY_p", "age_c", "gender"),
+  imp_var  = FALSE  # Do not keep "_imp" suffix
+)
+
+# Step 3: Second-step kNN imputation for O_c using LogY_c already imputed
+kNN_step2 <- kNN(
+  data     = kNN_step1,
+  variable = "O_c",
+  k        = 16,
+  dist_var = c("educ_c", "LogY_c", "LogY_p", "gender"),
+  imp_var  = FALSE
+)
+
+# Final dataset after two-step kNN imputation
+D_CFPS_MCAR_imp3 <- kNN_step2
+
+# Step 4: Validate imputation results (no remaining missingness)
+cat("Post-imputation missing rates (MCAR_Imp3 - kNN):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MCAR_imp3$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MCAR_imp3$O_c)),    3), "\n")
+```
+
+#### 3.1.4 Random Forest Imp - MCAR_Imp4
+
+```{r MCAR_imp4}
+# Step 0: Set seed for reproducibility
+set.seed(2025)
+
+# Step 1: Train random forest to predict LogY_c using complete cases
+train_LogY <- D_CFPS_obs_MCAR %>%
+  filter(!is.na(LogY_c), !is.na(educ_c), !is.na(LogY_p), !is.na(age_c), !is.na(gender))
+
+fit_rf_LogY <- randomForest(
+  formula = LogY_c ~ educ_c + LogY_p + age_c + gender,
+  data    = train_LogY,
+  ntree   = 300
+)
+
+# Step 2: Impute missing LogY_c using trained model
+D_imp <- D_CFPS_obs_MCAR
+pred_LogY <- predict(fit_rf_LogY, newdata = D_imp)
+D_imp$LogY_c[miss_LogY] <- pred_LogY[miss_LogY]
+
+# Step 3: Train random forest to predict O_c using imputed LogY_c
+train_O <- D_imp %>%
+  filter(!is.na(O_c), !is.na(educ_c), !is.na(LogY_c), !is.na(LogY_p), !is.na(gender))
+
+fit_rf_O <- randomForest(
+  formula = O_c ~ educ_c + LogY_c + LogY_p + gender,
+  data    = train_O,
+  ntree   = 300
+)
+
+# Step 4: Impute missing O_c using trained model
+pred_O <- predict(fit_rf_O, newdata = D_imp)
+D_imp$O_c[miss_O] <- pred_O[miss_O]
+
+# Step 5: Save the fully imputed dataset
+D_CFPS_MCAR_imp4 <- D_imp
+
+# Step 6: Check post-imputation missingness
+cat("Post-imputation missing rates (MCAR_Imp4 - Random Forest):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MCAR_imp4$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MCAR_imp4$O_c)),    3), "\n")
+```
+
+#### 3.1.5 EM-MLE Imp - MCAR_Imp5
+
+```{r MCAR_imp5}
+# Step 1: Convert labelled variables to numeric if needed
+D_clean <- D_CFPS_obs_MCAR %>%
+  mutate(across(
+    where(~ inherits(.x, "haven_labelled")),
+    ~ as.numeric(as_factor(.x))
+  ))
+
+# Step 2: Record original missing positions
+miss1 <- is.na(D_clean$LogY_c)
+miss2 <- is.na(D_clean$O_c)
+
+# Step 3: Initial regression imputation (only fill missing values into "_imp" columns)
+init1 <- lm(LogY_c ~ educ_c + LogY_p + age_c + gender, data = D_clean, na.action = na.exclude)
+pred1 <- predict(init1, D_clean)
+D_clean$LogY_c_imp <- if_else(miss1, pred1, D_clean$LogY_c)
+
+init2 <- lm(O_c ~ educ_c + LogY_c_imp + LogY_p + gender, data = D_clean, na.action = na.exclude)
+pred2 <- predict(init2, D_clean)
+D_clean$O_c_imp <- if_else(miss2, pred2, D_clean$O_c)
+
+# Step 4: EM Iteration (until convergence or max iterations)
+tol   <- 1e-6   # Convergence tolerance
+diff  <- Inf
+iter  <- 0
+beta1 <- coef(init1)
+beta2 <- coef(init2)
+
+while (diff > tol && iter < 100) {
+  iter <- iter + 1
+  
+  # M-step: Refit models using current imputed values
+  fit1 <- lm(LogY_c_imp ~ educ_c + LogY_p + age_c + gender, data = D_clean)
+  fit2 <- lm(O_c_imp    ~ educ_c + LogY_c_imp + LogY_p + gender, data = D_clean)
+  
+  newb1 <- coef(fit1)
+  newb2 <- coef(fit2)
+  diff  <- max(abs(c(newb1 - beta1, newb2 - beta2)))
+  beta1 <- newb1
+  beta2 <- newb2
+  
+  # E-step: Update only missing entries in "_imp" columns
+  D_clean$LogY_c_imp[miss1] <- 
+    beta1["(Intercept)"] +
+    beta1["educ_c"] * D_clean$educ_c[miss1] +
+    beta1["LogY_p"] * D_clean$LogY_p[miss1] +
+    beta1["age_c"]  * D_clean$age_c[miss1] +
+    beta1["gender"] * as.numeric(D_clean$gender[miss1])
+  
+  D_clean$O_c_imp[miss2] <- 
+    beta2["(Intercept)"] +
+    beta2["educ_c"]     * D_clean$educ_c[miss2] +
+    beta2["LogY_c_imp"] * D_clean$LogY_c_imp[miss2] +
+    beta2["LogY_p"]     * D_clean$LogY_p[miss2] +
+    beta2["gender"]     * as.numeric(D_clean$gender[miss2])
+}
+
+# Step 5: Construct final dataset by replacing only missing values
+D_CFPS_MCAR_imp5 <- D_CFPS_obs_MCAR
+D_CFPS_MCAR_imp5$LogY_c[miss1] <- D_clean$LogY_c_imp[miss1]
+D_CFPS_MCAR_imp5$O_c   [miss2] <- D_clean$O_c_imp[miss2]
+
+# Step 6: Report iterations and post-imputation status
+cat("EM Iterations: ", iter, "\n")
+cat("Post-imputation missing rates (MCAR_Imp5 - EM):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MCAR_imp5$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MCAR_imp5$O_c)),    3), "\n")
+```
+
+#### 3.1.6 MICE+Pooled Regression Imp - MCAR_Imp6
+
+```{r MCAR_imp6}
+# Step 1: Convert labelled variables to numeric
+D_clean <- D_CFPS_obs_MCAR %>%
+  mutate(across(
+    where(~ inherits(.x, "haven_labelled")),
+    ~ as.numeric(as_factor(.x))
+  ))
+
+# Step 2: Initialize mice with custom predictor matrix and methods
+init <- mice(D_clean, maxit = 0, printFlag = FALSE)
+pred <- init$predictorMatrix; pred[,] <- 0
+pred["LogY_c", c("educ_c", "LogY_p", "age_c", "gender")] <- 1
+pred["O_c",    c("educ_c", "LogY_c", "LogY_p", "gender")] <- 1
+
+meth <- init$method
+meth[] <- ""
+meth["LogY_c"] <- "norm"
+meth["O_c"]    <- "norm"
+
+# Step 3: Perform multiple imputations
+set.seed(2025)
+mice_imp <- mice(
+  data            = D_clean,
+  m               = 5,
+  maxit           = 10,
+  method          = meth,
+  predictorMatrix = pred,
+  printFlag       = FALSE
+)
+
+# Step 4: Record missing indicators
+miss_L <- is.na(D_CFPS_obs_MCAR$LogY_c)
+miss_O <- is.na(D_CFPS_obs_MCAR$O_c)
+
+# Step 5: Loop through imputed datasets to:
+# (a) fit 2-step regression models
+# (b) compute imputed values
+# (c) store for later pooling and MSE evaluation
+m <- mice_imp$m
+mse1_list <- numeric(m)
+mse2_list <- numeric(m)
+
+logy_imp_list <- vector("list", m)
+oc_imp_list   <- vector("list", m)
+
+D_full_df <- as.data.frame(D_CFPS_full)  # Ground truth for MSE
+
+for (i in seq_len(m)) {
+  dat_i <- as.data.frame(mice::complete(mice_imp, i))
+  
+  # Step 1: Fit & predict LogY_c
+  fit1   <- lm(LogY_c ~ educ_c + LogY_p + age_c + gender, data = dat_i)
+  pred_L <- predict(fit1, newdata = dat_i)
+  dat_i$LogY_c_imp <- ifelse(miss_L, pred_L, dat_i$LogY_c)
+  
+  # Step 2: Fit & predict O_c
+  fit2   <- lm(O_c ~ educ_c + LogY_c_imp + LogY_p + gender, data = dat_i)
+  pred_O <- predict(fit2, newdata = dat_i)
+  dat_i$O_c_imp <- ifelse(miss_O, pred_O, dat_i$O_c)
+  
+  # Store for pooling
+  logy_imp_list[[i]] <- dat_i$LogY_c_imp
+  oc_imp_list[[i]]   <- dat_i$O_c_imp
+  
+  # Evaluate MSE vs. true values
+  mse1_list[i] <- mean((dat_i$LogY_c_imp[miss_L] - D_full_df$LogY_c[miss_L])^2, na.rm = TRUE)
+  mse2_list[i] <- mean((dat_i$O_c_imp[miss_O]   - D_full_df$O_c[miss_O])^2,    na.rm = TRUE)
+}
+
+# Step 6: Pool imputed values by averaging across m datasets
+pooled_LogY <- do.call(cbind, logy_imp_list)
+pooled_O    <- do.call(cbind, oc_imp_list)
+
+D_CFPS_MCAR_imp6 <- D_CFPS_obs_MCAR
+D_CFPS_MCAR_imp6$LogY_c[miss_L] <- rowMeans(pooled_LogY)[miss_L]
+D_CFPS_MCAR_imp6$O_c   [miss_O] <- rowMeans(pooled_O)[miss_O]
+
+# Step 7: Check final missingness
+cat("MCAR - Post-imputation missing rate (imp6 - MICE + pooled regression):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MCAR_imp6$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MCAR_imp6$O_c)),    3), "\n")
+```
+
+### 3.2 Under MAR
+
+#### 3.2.1 Mean Imp - MAR_Imp1
+
+```{r MAR_imp1}
+# Step 1: Calculate means from observed values under MAR
+mean_LogY <- mean(D_CFPS_obs_MAR$LogY_c, na.rm = TRUE)
+mean_O    <- mean(D_CFPS_obs_MAR$O_c,    na.rm = TRUE)
+
+# Step 2: Apply mean imputation to missing values
+D_CFPS_MAR_imp1 <- D_CFPS_obs_MAR %>%
+  mutate(
+    LogY_c = if_else(is.na(LogY_c), mean_LogY, LogY_c),
+    O_c    = if_else(is.na(O_c),    mean_O,    O_c)
+  )
+
+# Step 3: Validate that no missing values remain
+cat("Post-imputation missing rates (MAR_Imp1 - Mean Imputation):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MAR_imp1$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MAR_imp1$O_c)),    3), "\n")
+```
+
+#### 3.2.2 Reg Imp - MAR_Imp2
+
+```{r MAR_imp2}
+# Step 1: Fit regression model for LogY_c using fully observed predictors
+fit_LogY <- lm(
+  LogY_c ~ educ_c + LogY_p + age_c + gender,
+  data      = D_CFPS_obs_MAR,
+  na.action = na.exclude
+)
+
+# Step 2: Impute missing LogY_c using model prediction
+D_CFPS_MAR_imp2 <- D_CFPS_obs_MAR %>%
+  mutate(
+    LogY_c = if_else(
+      is.na(LogY_c),
+      predict(fit_LogY, newdata = .),
+      LogY_c
+    )
+  )
+
+# Step 3: Fit regression model for O_c using imputed LogY_c
+fit_O <- lm(
+  O_c ~ educ_c + LogY_c + LogY_p + gender,
+  data      = D_CFPS_MAR_imp2,
+  na.action = na.exclude
+)
+
+# Step 4: Impute missing O_c using model prediction
+D_CFPS_MAR_imp2 <- D_CFPS_MAR_imp2 %>%
+  mutate(
+    O_c = if_else(
+      is.na(O_c),
+      predict(fit_O, newdata = .),
+      O_c
+    )
+  )
+
+# Step 5: Confirm no missing values remain
+cat("Post-imputation missing rates (MAR_Imp2 - Regression):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MAR_imp2$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MAR_imp2$O_c)),    3), "\n")
+```
+
+#### 3.2.3 kNN Imp - MAR_Imp3
+
+```{r MAR_imp3}
+# Step 1: Record original missing positions
+miss_LogY <- is.na(D_CFPS_obs_MAR$LogY_c)
+miss_O    <- is.na(D_CFPS_obs_MAR$O_c)
+
+# Step 2: First-step kNN imputation for LogY_c using fully observed covariates
+kNN_step1 <- kNN(
+  data     = D_CFPS_obs_MAR,
+  variable = "LogY_c",
+  k        = 16,
+  dist_var = c("educ_c", "LogY_p", "age_c", "gender"),
+  imp_var  = FALSE
+)
+
+# Step 3: Second-step kNN imputation for O_c using imputed LogY_c
+kNN_step2 <- kNN(
+  data     = kNN_step1,
+  variable = "O_c",
+  k        = 16,
+  dist_var = c("educ_c", "LogY_c", "LogY_p", "gender"),
+  imp_var  = FALSE
+)
+
+# Final imputed dataset
+D_CFPS_MAR_imp3 <- kNN_step2
+
+# Step 4: Validate post-imputation missingness
+cat("Post-imputation missing rates (MAR_Imp3 - kNN):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MAR_imp3$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MAR_imp3$O_c)),    3), "\n")
+```
+
+#### 3.2.4 Random Forest Imp - MAR_Imp4
+
+```{r MAR_imp4}
+# Step 0: Set seed for reproducibility
+set.seed(2025)
+
+# Step 1: Train random forest model to predict LogY_c using complete cases
+train_LogY <- D_CFPS_obs_MAR %>%
+  filter(!is.na(LogY_c), !is.na(educ_c), !is.na(LogY_p), !is.na(age_c), !is.na(gender))
+
+fit_rf_LogY <- randomForest(
+  formula = LogY_c ~ educ_c + LogY_p + age_c + gender,
+  data    = train_LogY,
+  ntree   = 300
+)
+
+# Step 2: Impute missing LogY_c values using the trained model
+D_imp <- D_CFPS_obs_MAR
+pred_LogY <- predict(fit_rf_LogY, newdata = D_imp)
+D_imp$LogY_c[miss_LogY] <- pred_LogY[miss_LogY]
+
+# Step 3: Train random forest model to predict O_c using updated LogY_c
+train_O <- D_imp %>%
+  filter(!is.na(O_c), !is.na(educ_c), !is.na(LogY_c), !is.na(LogY_p), !is.na(gender))
+
+fit_rf_O <- randomForest(
+  formula = O_c ~ educ_c + LogY_c + LogY_p + gender,
+  data    = train_O,
+  ntree   = 300
+)
+
+# Step 4: Impute missing O_c values using the trained model
+pred_O <- predict(fit_rf_O, newdata = D_imp)
+D_imp$O_c[miss_O] <- pred_O[miss_O]
+
+# Step 5: Save imputed dataset
+D_CFPS_MAR_imp4 <- D_imp
+
+# Step 6: Check post-imputation missingness
+cat("Post-imputation missing rates (MAR_Imp4 - Random Forest):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MAR_imp4$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MAR_imp4$O_c)),    3), "\n")
+```
+
+#### 3.2.5 EM-MLE Imp - MAR_Imp5
+
+```{r MAR_imp5}
+# Step 1: Convert labelled variables to numeric if needed
+D_clean <- D_CFPS_obs_MAR %>%
+  mutate(across(
+    where(~ inherits(.x, "haven_labelled")),
+    ~ as.numeric(as_factor(.x))
+  ))
+
+# Step 2: Record original missing positions
+miss1 <- is.na(D_clean$LogY_c)
+miss2 <- is.na(D_clean$O_c)
+
+# Step 3: Initial regression imputation (only fill missing into "_imp" columns)
+init1 <- lm(LogY_c ~ educ_c + LogY_p + age_c + gender, data = D_clean, na.action = na.exclude)
+pred1 <- predict(init1, D_clean)
+D_clean$LogY_c_imp <- if_else(miss1, pred1, D_clean$LogY_c)
+
+init2 <- lm(O_c ~ educ_c + LogY_c_imp + LogY_p + gender, data = D_clean, na.action = na.exclude)
+pred2 <- predict(init2, D_clean)
+D_clean$O_c_imp <- if_else(miss2, pred2, D_clean$O_c)
+
+# Step 4: EM iteration until convergence or max iterations
+tol   <- 1e-6    # Convergence tolerance
+diff  <- Inf
+iter  <- 0
+beta1 <- coef(init1)
+beta2 <- coef(init2)
+
+while (diff > tol && iter < 100) {
+  iter <- iter + 1
+
+  # M-step: Fit regressions using current imputed values
+  fit1 <- lm(LogY_c_imp ~ educ_c + LogY_p + age_c + gender, data = D_clean)
+  fit2 <- lm(O_c_imp    ~ educ_c + LogY_c_imp + LogY_p + gender, data = D_clean)
+
+  newb1 <- coef(fit1)
+  newb2 <- coef(fit2)
+  diff  <- max(abs(c(newb1 - beta1, newb2 - beta2)))  # Convergence check
+  beta1 <- newb1
+  beta2 <- newb2
+
+  # E-step: Update only missing values in "_imp" columns
+  D_clean$LogY_c_imp[miss1] <- 
+    beta1["(Intercept)"] +
+    beta1["educ_c"] * D_clean$educ_c[miss1] +
+    beta1["LogY_p"] * D_clean$LogY_p[miss1] +
+    beta1["age_c"]  * D_clean$age_c[miss1] +
+    beta1["gender"] * as.numeric(D_clean$gender[miss1])
+
+  D_clean$O_c_imp[miss2] <- 
+    beta2["(Intercept)"] +
+    beta2["educ_c"]     * D_clean$educ_c[miss2] +
+    beta2["LogY_c_imp"] * D_clean$LogY_c_imp[miss2] +
+    beta2["LogY_p"]     * D_clean$LogY_p[miss2] +
+    beta2["gender"]     * as.numeric(D_clean$gender[miss2])
+}
+
+# Step 5: Construct final dataset by replacing only missing values
+D_CFPS_MAR_imp5 <- D_CFPS_obs_MAR
+D_CFPS_MAR_imp5$LogY_c[miss1] <- D_clean$LogY_c_imp[miss1]
+D_CFPS_MAR_imp5$O_c   [miss2] <- D_clean$O_c_imp[miss2]
+
+# Step 6: Report iteration count and remaining missingness
+cat("EM iterations: ", iter, "\n")
+cat("Post-imputation missing rates (MAR_Imp5 - EM):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MAR_imp5$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MAR_imp5$O_c)),    3), "\n")
+```
+
+#### 3.2.6 MICE+Pooled Regression Imp - MAR_Imp6
+
+```{r MAR_imp6}
+# Step 1: Convert labelled variables to numeric
+D_clean <- D_CFPS_obs_MAR %>%
+  mutate(across(
+    where(~ inherits(.x, "haven_labelled")),
+    ~ as.numeric(as_factor(.x))
+  ))
+
+# Step 2: Initialize MICE with custom predictor matrix and method
+init <- mice(D_clean, maxit = 0, printFlag = FALSE)
+pred <- init$predictorMatrix; pred[,] <- 0
+pred["LogY_c", c("educ_c", "LogY_p", "age_c", "gender")] <- 1
+pred["O_c",    c("educ_c", "LogY_c", "LogY_p", "gender")] <- 1
+
+meth <- init$method
+meth[] <- ""
+meth["LogY_c"] <- "norm"
+meth["O_c"]    <- "norm"
+
+# Step 3: Run multiple imputations
+set.seed(2025)
+mice_imp <- mice(
+  data            = D_clean,
+  m               = 5,
+  maxit           = 10,
+  method          = meth,
+  predictorMatrix = pred,
+  printFlag       = FALSE
+)
+
+# Step 4: Record original missing positions
+miss_L <- is.na(D_CFPS_obs_MAR$LogY_c)
+miss_O <- is.na(D_CFPS_obs_MAR$O_c)
+
+# Step 5: Loop through each imputed dataset
+m         <- mice_imp$m
+mse1_list <- numeric(m)
+mse2_list <- numeric(m)
+
+logy_imp_list <- vector("list", m)
+oc_imp_list   <- vector("list", m)
+
+D_full_df <- as.data.frame(D_CFPS_full)  # Ground truth
+
+for (i in seq_len(m)) {
+  dat_i <- as.data.frame(mice::complete(mice_imp, i))
+  
+  # Step 1: Fit regression to predict LogY_c
+  fit1   <- lm(LogY_c ~ educ_c + LogY_p + age_c + gender, data = dat_i)
+  pred_L <- predict(fit1, newdata = dat_i)
+  dat_i$LogY_c_imp <- ifelse(miss_L, pred_L, dat_i$LogY_c)
+  
+  # Step 2: Fit regression to predict O_c using imputed LogY_c
+  fit2   <- lm(O_c ~ educ_c + LogY_c_imp + LogY_p + gender, data = dat_i)
+  pred_O <- predict(fit2, newdata = dat_i)
+  dat_i$O_c_imp <- ifelse(miss_O, pred_O, dat_i$O_c)
+  
+  # Store imputed values
+  logy_imp_list[[i]] <- dat_i$LogY_c_imp
+  oc_imp_list[[i]]   <- dat_i$O_c_imp
+  
+  # Compute MSE for current imputation
+  mse1_list[i] <- mean((dat_i$LogY_c_imp[miss_L] - D_full_df$LogY_c[miss_L])^2, na.rm = TRUE)
+  mse2_list[i] <- mean((dat_i$O_c_imp[miss_O]   - D_full_df$O_c[miss_O])^2,    na.rm = TRUE)
+}
+
+# Step 6: Pool imputed values (mean over m datasets)
+pooled_LogY <- do.call(cbind, logy_imp_list)
+pooled_O    <- do.call(cbind, oc_imp_list)
+
+D_CFPS_MAR_imp6 <- D_CFPS_obs_MAR
+D_CFPS_MAR_imp6$LogY_c[miss_L] <- rowMeans(pooled_LogY)[miss_L]
+D_CFPS_MAR_imp6$O_c   [miss_O] <- rowMeans(pooled_O)[miss_O]
+
+# Step 7: Validate final missingness
+cat("Post-imputation missing rates (MAR_Imp6 - MICE + Pooled):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MAR_imp6$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MAR_imp6$O_c)),    3), "\n")
+```
+
+### 3.3 Under MNAR
+
+#### 3.3.1 Mean Imp - MNAR_Imp1
+
+```{r MNAR_imp1}
+# Step 1: Calculate means for imputation using observed values
+mean_LogY <- mean(D_CFPS_obs_MNAR$LogY_c, na.rm = TRUE)
+mean_O    <- mean(D_CFPS_obs_MNAR$O_c,    na.rm = TRUE)
+
+# Step 2: Apply mean imputation to fill missing values
+D_CFPS_MNAR_imp1 <- D_CFPS_obs_MNAR %>%
+  mutate(
+    LogY_c = if_else(is.na(LogY_c), mean_LogY, LogY_c),
+    O_c    = if_else(is.na(O_c),    mean_O,    O_c)
+  )
+
+# Step 3: Check that all missing values have been imputed
+cat("Post-imputation missing rates (MNAR_Imp1 - Mean Imputation):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MNAR_imp1$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MNAR_imp1$O_c)),    3), "\n")
+```
+
+#### 3.3.2 Reg Imp - MNAR_Imp2
+
+```{r MNAR_imp2}
+# Step 1: Fit regression model for LogY_c using fully observed predictors
+fit_LogY <- lm(
+  LogY_c ~ educ_c + LogY_p + age_c + gender,
+  data      = D_CFPS_obs_MNAR,
+  na.action = na.exclude
+)
+
+# Step 2: Impute missing LogY_c using model predictions
+D_CFPS_MNAR_imp2 <- D_CFPS_obs_MNAR %>%
+  mutate(
+    LogY_c = if_else(
+      is.na(LogY_c),
+      predict(fit_LogY, newdata = .),
+      LogY_c
+    )
+  )
+
+# Step 3: Fit regression model for O_c using imputed LogY_c
+fit_O <- lm(
+  O_c ~ educ_c + LogY_c + LogY_p + gender,
+  data      = D_CFPS_MNAR_imp2,
+  na.action = na.exclude
+)
+
+# Step 4: Impute missing O_c using model predictions
+D_CFPS_MNAR_imp2 <- D_CFPS_MNAR_imp2 %>%
+  mutate(
+    O_c = if_else(
+      is.na(O_c),
+      predict(fit_O, newdata = .),
+      O_c
+    )
+  )
+
+# Step 5: Check that all missing values have been imputed
+cat("Post-imputation missing rates (MNAR_Imp2 - Regression):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MNAR_imp2$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MNAR_imp2$O_c)),    3), "\n")
+```
+
+#### 3.3.3 kNN Imp - MNAR_Imp3
+
+```{r MNAR_imp3}
+# Step 1: Record original missing positions
+miss_LogY <- is.na(D_CFPS_obs_MNAR$LogY_c)
+miss_O    <- is.na(D_CFPS_obs_MNAR$O_c)
+
+# Step 2: First-step kNN imputation for LogY_c using complete predictors
+kNN_step1 <- kNN(
+  data     = D_CFPS_obs_MNAR,
+  variable = "LogY_c",
+  k        = 16,
+  dist_var = c("educ_c", "LogY_p", "age_c", "gender"),
+  imp_var  = FALSE
+)
+
+# Step 3: Second-step kNN imputation for O_c using imputed LogY_c
+kNN_step2 <- kNN(
+  data     = kNN_step1,
+  variable = "O_c",
+  k        = 16,
+  dist_var = c("educ_c", "LogY_c", "LogY_p", "gender"),
+  imp_var  = FALSE
+)
+
+# Step 4: Store final imputed dataset
+D_CFPS_MNAR_imp3 <- kNN_step2
+
+# Step 5: Validate post-imputation missingness
+cat("Post-imputation missing rates (MNAR_Imp3 - kNN):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MNAR_imp3$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MNAR_imp3$O_c)),    3), "\n")
+```
+
+#### 3.3.4 Random Forest Imp - MNAR_Imp4
+
+```{r MNAR_imp4}
+# Step 0: Set random seed for reproducibility
+set.seed(2025)
+
+# Step 1: Train Random Forest model to predict LogY_c using complete cases
+train_LogY <- D_CFPS_obs_MNAR %>%
+  filter(!is.na(LogY_c), !is.na(educ_c), !is.na(LogY_p), !is.na(age_c), !is.na(gender))
+
+fit_rf_LogY <- randomForest(
+  formula = LogY_c ~ educ_c + LogY_p + age_c + gender,
+  data    = train_LogY,
+  ntree   = 300
+)
+
+# Step 2: Impute missing LogY_c
+D_imp <- D_CFPS_obs_MNAR
+pred_LogY <- predict(fit_rf_LogY, newdata = D_imp)
+D_imp$LogY_c[miss_LogY] <- pred_LogY[miss_LogY]
+
+# Step 3: Train Random Forest model to predict O_c using imputed LogY_c
+train_O <- D_imp %>%
+  filter(!is.na(O_c), !is.na(educ_c), !is.na(LogY_c), !is.na(LogY_p), !is.na(gender))
+
+fit_rf_O <- randomForest(
+  formula = O_c ~ educ_c + LogY_c + LogY_p + gender,
+  data    = train_O,
+  ntree   = 300
+)
+
+# Step 4: Impute missing O_c
+pred_O <- predict(fit_rf_O, newdata = D_imp)
+D_imp$O_c[miss_O] <- pred_O[miss_O]
+
+# Step 5: Save final imputed dataset
+D_CFPS_MNAR_imp4 <- D_imp
+
+# Step 6: Validate missingness
+cat("Post-imputation missing rates (MNAR_Imp4 - Random Forest):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MNAR_imp4$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MNAR_imp4$O_c)),    3), "\n")
+```
+
+#### 3.3.5 EM-MLE Imp - MNAR_Imp5
+
+```{r MNAR_imp5}
+# Step 1: Convert labelled variables to numeric
+D_clean <- D_CFPS_obs_MNAR %>%
+  mutate(across(
+    where(~ inherits(.x, "haven_labelled")),
+    ~ as.numeric(as_factor(.x))
+  ))
+
+# Step 2: Record original missing positions
+miss1 <- is.na(D_clean$LogY_c)
+miss2 <- is.na(D_clean$O_c)
+
+# Step 3: Initial regression imputation (fill "_imp" columns only)
+init1 <- lm(LogY_c ~ educ_c + LogY_p + age_c + gender, data = D_clean, na.action = na.exclude)
+pred1 <- predict(init1, D_clean)
+D_clean$LogY_c_imp <- if_else(miss1, pred1, D_clean$LogY_c)
+
+init2 <- lm(O_c ~ educ_c + LogY_c_imp + LogY_p + gender, data = D_clean, na.action = na.exclude)
+pred2 <- predict(init2, D_clean)
+D_clean$O_c_imp <- if_else(miss2, pred2, D_clean$O_c)
+
+# Step 4: EM Iteration
+tol   <- 1e-6   # convergence tolerance
+diff  <- Inf
+iter  <- 0
+beta1 <- coef(init1)
+beta2 <- coef(init2)
+
+while (diff > tol && iter < 100) {
+  iter <- iter + 1
+
+  # M-step: Refit models on current imputed values
+  fit1 <- lm(LogY_c_imp ~ educ_c + LogY_p + age_c + gender, data = D_clean)
+  fit2 <- lm(O_c_imp    ~ educ_c + LogY_c_imp + LogY_p + gender, data = D_clean)
+
+  newb1 <- coef(fit1); newb2 <- coef(fit2)
+  diff  <- max(abs(c(newb1 - beta1, newb2 - beta2)))  # max parameter change
+  beta1 <- newb1; beta2 <- newb2
+
+  # E-step: Update only missing values
+  D_clean$LogY_c_imp[miss1] <- 
+    beta1["(Intercept)"] +
+    beta1["educ_c"] * D_clean$educ_c[miss1] +
+    beta1["LogY_p"] * D_clean$LogY_p[miss1] +
+    beta1["age_c"]  * D_clean$age_c[miss1] +
+    beta1["gender"] * as.numeric(D_clean$gender[miss1])
+
+  D_clean$O_c_imp[miss2] <- 
+    beta2["(Intercept)"] +
+    beta2["educ_c"]     * D_clean$educ_c[miss2] +
+    beta2["LogY_c_imp"] * D_clean$LogY_c_imp[miss2] +
+    beta2["LogY_p"]     * D_clean$LogY_p[miss2] +
+    beta2["gender"]     * as.numeric(D_clean$gender[miss2])
+}
+
+# Step 5: Create final imputed dataset by replacing only missing values
+D_CFPS_MNAR_imp5 <- D_CFPS_obs_MNAR
+D_CFPS_MNAR_imp5$LogY_c[miss1] <- D_clean$LogY_c_imp[miss1]
+D_CFPS_MNAR_imp5$O_c   [miss2] <- D_clean$O_c_imp[miss2]
+
+# Step 6: Report results
+cat("EM Iterations: ", iter, "\n")
+cat("Post-imputation missing rates (MNAR_Imp5 - EM):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MNAR_imp5$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MNAR_imp5$O_c)),    3), "\n")
+```
+
+#### 3.3.6 MICE+Pooled Regression Imp - MNAR_Imp6
+
+```{r MNAR_imp6}
+# Step 1: Convert labelled variables to numeric
+D_clean <- D_CFPS_obs_MNAR %>%
+  mutate(across(
+    where(~ inherits(.x, "haven_labelled")),
+    ~ as.numeric(as_factor(.x))
+  ))
+
+# Step 2: Initialize MICE with custom predictor matrix and method
+init <- mice(D_clean, maxit = 0, printFlag = FALSE)
+pred <- init$predictorMatrix; pred[,] <- 0
+pred["LogY_c", c("educ_c", "LogY_p", "age_c", "gender")] <- 1
+pred["O_c",    c("educ_c", "LogY_c", "LogY_p", "gender")] <- 1
+
+meth <- init$method
+meth[] <- ""
+meth["LogY_c"] <- "norm"
+meth["O_c"]    <- "norm"
+
+# Step 3: Run multiple imputations
+set.seed(2025)
+mice_imp <- mice(
+  data            = D_clean,
+  m               = 5,
+  maxit           = 10,
+  method          = meth,
+  predictorMatrix = pred,
+  printFlag       = FALSE
+)
+
+# Step 4: Record original missing positions
+miss_L <- is.na(D_CFPS_obs_MNAR$LogY_c)
+miss_O <- is.na(D_CFPS_obs_MNAR$O_c)
+
+# Step 5: Loop through each imputed dataset
+m         <- mice_imp$m
+mse1_list <- numeric(m)
+mse2_list <- numeric(m)
+
+logy_imp_list <- vector("list", m)
+oc_imp_list   <- vector("list", m)
+
+D_full_df <- as.data.frame(D_CFPS_full)  # Ground truth
+
+for (i in seq_len(m)) {
+  dat_i <- as.data.frame(mice::complete(mice_imp, i))
+  
+  # Step 1: Fit regression to predict LogY_c
+  fit1   <- lm(LogY_c ~ educ_c + LogY_p + age_c + gender, data = dat_i)
+  pred_L <- predict(fit1, newdata = dat_i)
+  dat_i$LogY_c_imp <- ifelse(miss_L, pred_L, dat_i$LogY_c)
+  
+  # Step 2: Fit regression to predict O_c using imputed LogY_c
+  fit2   <- lm(O_c ~ educ_c + LogY_c_imp + LogY_p + gender, data = dat_i)
+  pred_O <- predict(fit2, newdata = dat_i)
+  dat_i$O_c_imp <- ifelse(miss_O, pred_O, dat_i$O_c)
+  
+  # Store imputed values
+  logy_imp_list[[i]] <- dat_i$LogY_c_imp
+  oc_imp_list[[i]]   <- dat_i$O_c_imp
+  
+  # Compute MSE for current imputation
+  mse1_list[i] <- mean((dat_i$LogY_c_imp[miss_L] - D_full_df$LogY_c[miss_L])^2, na.rm = TRUE)
+  mse2_list[i] <- mean((dat_i$O_c_imp[miss_O]   - D_full_df$O_c[miss_O])^2,    na.rm = TRUE)
+}
+
+# Step 6: Pool imputed values (mean over m datasets)
+pooled_LogY <- do.call(cbind, logy_imp_list)
+pooled_O    <- do.call(cbind, oc_imp_list)
+
+D_CFPS_MNAR_imp6 <- D_CFPS_obs_MNAR
+D_CFPS_MNAR_imp6$LogY_c[miss_L] <- rowMeans(pooled_LogY)[miss_L]
+D_CFPS_MNAR_imp6$O_c   [miss_O] <- rowMeans(pooled_O)[miss_O]
+
+# Step 7: Validate final missingness
+cat("Post-imputation missing rates (MNAR_Imp6 - MICE + Pooled):\n")
+cat(" → LogY_c: ", round(mean(is.na(D_CFPS_MNAR_imp6$LogY_c)), 3), "\n")
+cat(" → O_c   : ", round(mean(is.na(D_CFPS_MNAR_imp6$O_c)),    3), "\n")
+```
+
+## 4 Evaluation
+
+### 4.1 Definition of Evaluating Metrics
+
+#### 4.1.1 MSE/MAE
+
+```{r MSE}
+# Evaluate imputation accuracy by comparing imputed values against ground truth
+# Only evaluate on originally missing entries
+evaluate_numeric_accuracy <- function(imp_df, true_df, miss_logy, miss_o) {
+  tibble(
+    MSE_LogY = mean((imp_df$LogY_c[miss_logy] - true_df$LogY_c[miss_logy])^2, na.rm = TRUE),  # Mean Squared Error
+    MAE_LogY = mean(abs(imp_df$LogY_c[miss_logy] - true_df$LogY_c[miss_logy]), na.rm = TRUE), # Mean Absolute Error
+    MSE_O    = mean((imp_df$O_c[miss_o] - true_df$O_c[miss_o])^2, na.rm = TRUE),
+    MAE_O    = mean(abs(imp_df$O_c[miss_o] - true_df$O_c[miss_o]), na.rm = TRUE)
+  )
+}
+```
+
+#### 4.1.2 PCA of SES_index
+
+```{r PCA}
+# 1. Construct SES index via PCA on standardized LogY_c, O_c, educ_c
+compute_SES_index <- function(df) {
+  vars_needed <- c("educ_c", "LogY_c", "O_c")
+  
+  # Filter complete cases
+  df_valid <- df %>% select(all_of(vars_needed)) %>% drop_na()
+  
+  # If too few cases, skip PCA
+  if (nrow(df_valid) < 5) {
+    df$SES_index <- NA_real_
+    return(df)
+  }
+
+  # Perform PCA
+  pca_res <- prcomp(df_valid, scale. = TRUE)
+  SES_scores <- predict(pca_res)[, 1]
+
+  # Assign scores back to full dataset
+  df$SES_index <- NA_real_
+  df$SES_index[complete.cases(df[, vars_needed])] <- SES_scores
+  return(df)
+}
+```
+
+#### 4.1.3 KL distribution difference
+
+```{r KL_D}
+# 2. Evaluate SES distribution difference between imputed and true datasets using KL divergence
+evaluate_SES_kl_debug <- function(imp_df, true_df) {
+  SES_true <- true_df$SES_index
+  SES_imp  <- imp_df$SES_index
+  
+  # Handle fully missing cases
+  if (all(is.na(SES_true)) || all(is.na(SES_imp))) {
+    warning("SES_index is fully missing in either dataset")
+    return(tibble(KL_SES = NA_real_))
+  }
+
+  # Estimate kernel densities
+  dens_true <- tryCatch(density(SES_true, na.rm = TRUE), error = function(e) NULL)
+  dens_imp  <- tryCatch(density(SES_imp,  na.rm = TRUE), error = function(e) NULL)
+  
+  if (is.null(dens_true) || is.null(dens_imp)) {
+    warning("Density estimation failed")
+    return(tibble(KL_SES = NA_real_))
+  }
+
+  # Align x-range for comparison
+  xout <- seq(
+    max(min(dens_true$x), min(dens_imp$x)),
+    min(max(dens_true$x), max(dens_imp$x)),
+    length.out = 512
+  )
+  
+  interp_true <- approx(dens_true$x, dens_true$y, xout = xout)$y
+  interp_imp  <- approx(dens_imp$x,  dens_imp$y,  xout = xout)$y
+
+  # Normalize to sum 1 (probability densities)
+  interp_true <- interp_true / sum(interp_true)
+  interp_imp  <- interp_imp / sum(interp_imp)
+  
+  if (any(interp_true == 0) || any(interp_imp == 0)) {
+    warning("Zero density detected, log(0) may occur")
+  }
+
+  # Compute KL divergence with smoothing
+  kl <- tryCatch({
+    sum(interp_true * log((interp_true + 1e-10) / (interp_imp + 1e-10)))
+  }, error = function(e) {
+    warning("KL computation failed: ", conditionMessage(e))
+    return(NA_real_)
+  })
+
+  tibble(KL_SES = kl)
+}
+```
+
+#### 4.1.4 Gender Gap Bias
+
+```{r Gender}
+# Evaluate gender income gap based on imputed LogY_c
+evaluate_gender_gap <- function(imp_df) {
+  # Step 1: Compute mean LogY_c by gender (0 = female, 1 = male)
+  mean_imp <- imp_df %>%
+    filter(gender %in% c(0, 1)) %>%
+    group_by(gender) %>%
+    summarise(mean_income = mean(LogY_c, na.rm = TRUE), .groups = "drop") %>%
+    pivot_wider(
+      names_from = gender,
+      values_from = mean_income,
+      names_prefix = "gender_"
+    )
+
+  # Step 2: Check both gender groups are present
+  if (!all(c("gender_0", "gender_1") %in% names(mean_imp))) {
+    return(tibble(GenderGapBias = NA_real_))
+  }
+
+  # Step 3: Compute male - female log income gap
+  bias <- mean_imp$gender_1 - mean_imp$gender_0
+  tibble(GenderGapBias = bias)
+}
+```
+
+#### 4.1.5 Urban Gap Bias
+
+```{r Urban}
+# Evaluate the urban-rural income gap (LogY_c) in imputed dataset
+evaluate_urban_gap <- function(imp_df) {
+  # Step 1: Compute mean LogY_c by urban status (0 = rural, 1 = urban)
+  mean_imp <- imp_df %>%
+    filter(urban %in% c(0, 1)) %>%
+    group_by(urban) %>%
+    summarise(mean_income = mean(LogY_c, na.rm = TRUE), .groups = "drop") %>%
+    pivot_wider(
+      names_from   = urban,
+      values_from  = mean_income,
+      names_prefix = "urban_"
+    )
+
+  # Step 2: Ensure both urban groups are present
+  if (!all(c("urban_0", "urban_1") %in% names(mean_imp))) {
+    return(tibble(UrbanGapBias = NA_real_))
+  }
+
+  # Step 3: Compute the gap: urban - rural
+  bias <- mean_imp$urban_1 - mean_imp$urban_0
+  tibble(UrbanGapBias = bias)
+}
+```
+
+#### 4.1.6 Net Directional Mobility
+
+```{r NDM}
+# Helper function: categorize continuous SIOPS score into 5 ordered groups
+categorize_siops <- function(x) {
+  case_when(
+    x < 30       ~ 1,
+    x < 45       ~ 2,
+    x < 55       ~ 3,
+    x < 70       ~ 4,
+    x >= 70      ~ 5,
+    TRUE         ~ NA_real_
+  )
+}
+
+# Evaluate occupational mobility: distributional difference & directional bias
+evaluate_occ_mobility <- function(imp_df, true_df) {
+  # Step 1: Create groupings and mobility flow for imputed data
+  df_imp <- imp_df %>%
+    mutate(
+      O_c_group = categorize_siops(O_c),
+      O_p_group = categorize_siops(O_p),
+      flow = O_c_group - O_p_group
+    )
+
+  # Step 2: Create same variables for the true dataset
+  df_true <- true_df %>%
+    mutate(
+      O_c_group = categorize_siops(O_c),
+      O_p_group = categorize_siops(O_p),
+      flow = O_c_group - O_p_group
+    )
+
+  # Step 3: Compute joint mobility distribution (parent × child)
+  tab_imp  <- table(df_imp$O_p_group, df_imp$O_c_group)
+  tab_true <- table(df_true$O_p_group, df_true$O_c_group)
+
+  # Step 4: Normalize to get joint distribution proportions
+  prop_imp  <- prop.table(tab_imp)
+  prop_true <- prop.table(tab_true)
+
+  # Step 5: L1 distance for joint distribution difference
+  mobility_dist <- sum(abs(prop_imp - prop_true), na.rm = TRUE)
+
+  # Step 6: Net directional bias in occupational flow
+  net_directional_bias <- mean(df_imp$flow - df_true$flow, na.rm = TRUE)
+
+  # Output as tibble
+  tibble(
+    MobilityL1Dist = mobility_dist,
+    NetDirectionalMobility = net_directional_bias
+  )
+}
+```
+
+### 4.2 Combination of Benchmarks
+
+```{r Combine}
+# Ensure SES index is computed for the full "true" dataset
+D_CFPS_full <- compute_SES_index(D_CFPS_full)
+
+# Function to evaluate all imputation methods stored in a named list
+evaluate_all_methods <- function(imputed_list, true_df, miss_logy, miss_o) {
+  # Pre-compute SES index for the true dataset
+  true_df <- compute_SES_index(true_df)
+
+  # Loop over each imputed dataset using imap (to preserve names)
+  imap_dfr(imputed_list, ~{
+    message("Evaluating method: ", .y)  # Display current method
+
+    imp_df <- compute_SES_index(.x)  # Compute SES for current imputed data
+
+    # Collect evaluation metrics
+    acc  <- evaluate_numeric_accuracy(imp_df, true_df, miss_logy, miss_o)
+    ses  <- evaluate_SES_kl_debug(imp_df, true_df)
+    gap1 <- evaluate_gender_gap(imp_df)
+    gap2 <- evaluate_urban_gap(imp_df)
+    mob  <- evaluate_occ_mobility(imp_df, true_df)
+
+    # Combine all results into a single row with method name
+    bind_cols(Method = .y, acc, ses, gap1, gap2, mob)
+  })
+}
+```
+
+### 4.3 MCAR Evaluation
+
+```{r MCAR_Eva}
+# Construct a list of imputed datasets under MCAR mechanism
+imputed_list_MCAR <- list(
+  imp1 = D_CFPS_MCAR_imp1,  # Mean Imputation
+  imp2 = D_CFPS_MCAR_imp2,  # Regression Imputation
+  imp3 = D_CFPS_MCAR_imp3,  # k-Nearest Neighbors (kNN) Imputation
+  imp4 = D_CFPS_MCAR_imp4,  # Random Forest Imputation
+  imp5 = D_CFPS_MCAR_imp5,  # Expectation-Maximization (EM) Imputation
+  imp6 = D_CFPS_MCAR_imp6   # Multiple Imputation using Chained Equations (MICE)
+)
+
+# Identify missing indicators for LogY_c and O_c in the observed dataset
+miss_logy <- is.na(D_CFPS_obs_MCAR$LogY_c)
+miss_o    <- is.na(D_CFPS_obs_MCAR$O_c)
+
+# Run comprehensive evaluation across all imputed datasets
+result_tbl_MCAR <- evaluate_all_methods(
+  imputed_list = imputed_list_MCAR,
+  true_df      = D_CFPS_full,
+  miss_logy    = miss_logy,
+  miss_o       = miss_o
+)
+
+# Print the evaluation results
+print(result_tbl_MCAR)
+```
+
+### 4.4 MAR Evaluation
+
+```{r MAR_Eva}
+# 1. Define a list of imputed datasets under the MAR mechanism
+imputed_list_MAR <- list(
+  imp1 = D_CFPS_MAR_imp1,  # Mean Imputation
+  imp2 = D_CFPS_MAR_imp2,  # Regression Imputation
+  imp3 = D_CFPS_MAR_imp3,  # k-Nearest Neighbors (kNN) Imputation
+  imp4 = D_CFPS_MAR_imp4,  # Random Forest Imputation
+  imp5 = D_CFPS_MAR_imp5,  # Expectation-Maximization (EM) Imputation
+  imp6 = D_CFPS_MAR_imp6   # Multiple Imputation using Chained Equations (MICE)
+)
+
+# 2. Identify missing positions for LogY_c and O_c in the MAR observed dataset
+miss_logy <- is.na(D_CFPS_obs_MAR$LogY_c)
+miss_o    <- is.na(D_CFPS_obs_MAR$O_c)
+
+# 3. Run the unified evaluation across all imputation methods
+result_tbl_MAR <- evaluate_all_methods(
+  imputed_list = imputed_list_MAR,
+  true_df      = D_CFPS_full,
+  miss_logy    = miss_logy,
+  miss_o       = miss_o
+)
+
+# 4. Display the evaluation results
+print(result_tbl_MAR)
+```
+
+### 4.5 MNAR Evaluation
+
+```{r MNAR_Eva}
+# 1. Define a list of imputed datasets under the MNAR mechanism
+imputed_list_MNAR <- list(
+  imp1 = D_CFPS_MNAR_imp1,  # Mean Imputation
+  imp2 = D_CFPS_MNAR_imp2,  # Regression Imputation
+  imp3 = D_CFPS_MNAR_imp3,  # k-Nearest Neighbors (kNN) Imputation
+  imp4 = D_CFPS_MNAR_imp4,  # Random Forest Imputation
+  imp5 = D_CFPS_MNAR_imp5,  # Expectation-Maximization (EM) Imputation
+  imp6 = D_CFPS_MNAR_imp6   # Multiple Imputation using Chained Equations (MICE)
+)
+
+# 2. Identify missing positions for LogY_c and O_c in the MNAR observed dataset
+miss_logy <- is.na(D_CFPS_obs_MNAR$LogY_c)
+miss_o    <- is.na(D_CFPS_obs_MNAR$O_c)
+
+# 3. Run the unified evaluation across all imputation methods
+result_tbl_MNAR <- evaluate_all_methods(
+  imputed_list = imputed_list_MNAR,
+  true_df      = D_CFPS_full,
+  miss_logy    = miss_logy,
+  miss_o       = miss_o
+)
+
+# 4. Display the evaluation results
+print(result_tbl_MNAR)
+```
+
+## 5 Visualization
+
+### 5.1 Analytic Table
+
+```{r AT}
+# Load evaluation results from Excel and preprocess
+AT <- read_excel("/Users/golfmi/Desktop/HKU SRP/Poster/Eva_Percent.xlsx") %>%
+  drop_na() %>%  # Remove rows with any missing values
+  mutate(
+    # Round all numeric columns to 3 decimal places
+    across(where(is.numeric), ~ round(., 3)),
+    
+    # Extract missingness type (e.g., MCAR, MAR, MNAR) from method name
+    MissingType = str_extract(Method, "^[A-Z]+"),
+    
+    # Extract method ID (e.g., 1, 2, 3, ...) from method name
+    MethodID = str_extract(Method, "(?<=_imp)\\d+"),
+    
+    # Extract missing percentage from the end of the method name
+    MissingPct = as.numeric(str_extract(Method, "\\d+$")),
+    
+    # Ensure MethodID is treated as an ordered factor for plotting
+    MethodID = factor(MethodID, levels = sort(unique(as.numeric(MethodID))))
+  )
+```
+
+### 5.2 Define the Plotting Form
+
+```{r PF}
+plot_boxline_style <- function(metric) {
+  ggplot(AT, aes(x = factor(MissingPct), y = .data[[metric]], fill = MissingType)) +
+    
+    # Boxplot for distribution per missing rate
+    geom_boxplot(alpha = 0.5, outlier.shape = NA, width = 0.5) +
+    
+    # Line to show performance trend of each method under different missing types
+    geom_line(
+      aes(
+        group = interaction(MethodID, MissingType),
+        color = MethodID,
+        linetype = MissingType
+      ),
+      position = position_dodge(width = 0.3),
+      size = 1
+    ) +
+    
+    # Aesthetic settings
+    scale_fill_brewer(palette = "Set2") +
+    scale_color_brewer(palette = "Dark2") +
+    scale_linetype_manual(values = c("MCAR" = "solid", "MAR" = "dashed", "MNAR" = "dotted")) +
+    
+    # Labels and legends
+    labs(
+      title    = metric,
+      x        = "Missing Rate (%)",
+      y        = metric,
+      fill     = "Missing Type (Box)",
+      color    = "Imputation Method (Color)",
+      linetype = "Missing Type (Line)"
+    ) +
+    
+    # Theme and layout
+    theme_minimal(base_size = 13) +
+    theme(
+      plot.title    = element_text(face = "bold", size = 14),
+      legend.position = "bottom",
+      legend.box    = "vertical"
+    )
+}
+```
+
+#### 5.2.1 Error Metrics
+
+```{r Error_Metrics}
+wrap_plots(
+  plot_boxline_style("MSE_LogY"),
+  plot_boxline_style("MSE_O"),
+  ncol = 2
+) + plot_annotation(title = "Error Metrics by Method and Missing Mechanism")
+```
+
+#### 5.2.2 Bias Metrics
+
+```{r Bias_Metrics}
+wrap_plots(
+  plot_boxline_style("GenderGapBias"),
+  plot_boxline_style("UrbanGapBias"),
+  ncol = 2
+) + plot_annotation(
+  title = "Bias Metrics by Method and Mechanism",
+  theme = theme(plot.title = element_text(size = 16, face = "bold"))
+)
+```
+
+#### 5.2.3 Mobility Metrics
+
+```{r Mobility_Metrics}
+wrap_plots(
+  plot_boxline_style("KL_SES"),
+  plot_boxline_style("NetDirectionalMobility"),
+  ncol = 2
+) + plot_annotation(title = "Mobility Metrics by Method and Mechanism")
+```
+
+### 5.3 Model Inference on `LogY_c` and `O_c`
+
+#### 5.3.1 Extract Estimates
+
+```{r Estimates}
+# Significance star labels
+add_stars <- function(p) {
+  if (p < 0.001) return("***")
+  else if (p < 0.01) return("**")
+  else if (p < 0.05) return("*")
+  else if (p < 0.1) return(".")
+  else return("")
+}
+# Run regressions and extract coefficients and R² values
+run_lm_pair <- function(full_data, imputed_list, mechanism_label = "MCAR") {
+  all_data <- c(list(baseline = full_data), imputed_list)
+  result <- list()
+  
+  for (name in names(all_data)) {
+    df <- all_data[[name]]
+    
+    # Model 1: LogY_c
+    model1 <- lm(LogY_c ~ educ_c + LogY_p + age_c + gender, data = df)
+    smry1 <- summary(model1)
+    coef1 <- as.data.frame(smry1$coefficients)
+    educ1 <- coef1["educ_c", ]
+    
+    # Model 2: O_c
+    model2 <- lm(O_c ~ educ_c + LogY_c + LogY_p + gender, data = df)
+    smry2 <- summary(model2)
+    coef2 <- as.data.frame(smry2$coefficients)
+    educ2 <- coef2["educ_c", ]
+    
+    result[[name]] <- data.frame(
+      ImpMethod    = name,
+      Mechanism    = mechanism_label,
+      Estimate_LogY = educ1$Estimate,
+      SE_LogY       = educ1$`Std. Error`,
+      R2_LogY       = smry1$r.squared,
+      Estimate_O    = educ2$Estimate,
+      SE_O          = educ2$`Std. Error`,
+      R2_O          = smry2$r.squared
+    )
+  }
+  
+  return(bind_rows(result))
+}
+```
+
+#### 5.3.2 Run for all mechanisms
+
+```{r run_through}
+result_MCAR <- run_lm_pair(D_CFPS_full, imputed_list_MCAR, "MCAR")
+result_MAR  <- run_lm_pair(D_CFPS_full, imputed_list_MAR,  "MAR")
+result_MNAR <- run_lm_pair(D_CFPS_full, imputed_list_MNAR, "MNAR")
+result_all  <- bind_rows(result_MCAR, result_MAR, result_MNAR)
+```
+
+#### 5.3.3 Setup the color palette
+
+```{r setup}
+imp_colors <- scale_color_brewer(palette = "Dark2")
+imp_palette_vals <- RColorBrewer::brewer.pal(8, "Dark2")
+
+imp_color_map <- c(
+  "baseline" = "black",   # Baseline shown in black
+  "imp1" = imp_palette_vals[1],
+  "imp2" = imp_palette_vals[2],
+  "imp3" = imp_palette_vals[3],
+  "imp4" = imp_palette_vals[4],
+  "imp5" = imp_palette_vals[5],
+  "imp6" = imp_palette_vals[6]
+)
+```
+
+#### 5.3.4 Coefficient
+
+```{r Coe}
+p5 <- ggplot(result_all, aes(x = Mechanism, y = Estimate_LogY, color = ImpMethod, group = ImpMethod)) +
+  geom_point(size = 3, position = position_dodge(width = 0.5)) +
+  geom_errorbar(aes(ymin = Estimate_LogY - SE_LogY, ymax = Estimate_LogY + SE_LogY),
+                width = 0.2, position = position_dodge(width = 0.5)) +
+  scale_color_manual(values = imp_color_map) +
+  labs(
+    title = "educ_c Coefficient in LogY_c Model",
+    y = "Estimate ± SE",
+    x = "Missing Mechanism",
+    color = "Imputation Method"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "bottom"
+  )
+
+p6 <- ggplot(result_all, aes(x = Mechanism, y = Estimate_O, color = ImpMethod, group = ImpMethod)) +
+  geom_point(size = 3, position = position_dodge(width = 0.5)) +
+  geom_errorbar(aes(ymin = Estimate_O - SE_O, ymax = Estimate_O + SE_O),
+                width = 0.2, position = position_dodge(width = 0.5)) +
+  scale_color_manual(values = imp_color_map) +
+  labs(
+    title = "educ_c Coefficient in O_c Model",
+    y = "Estimate ± SE",
+    x = "Missing Mechanism",
+    color = "Imputation Method"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "bottom"
+  )
+
+```
+
+#### 5.3.5 R²
+
+```{r R²}
+p7 <- ggplot(result_all, aes(x = Mechanism, y = R2_LogY, fill = ImpMethod)) +
+  geom_col(position = "dodge", alpha = 0.7) +
+  scale_fill_manual(values = imp_color_map) +
+  geom_text(aes(label = round(R2_LogY, 3)),
+            position = position_dodge(width = 0.9), vjust = -0.4, size = 3) +
+  labs(
+    title = "R² of LogY_c Model",
+    y = "R²",
+    x = "Missing Mechanism",
+    fill = "Imputation Method"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "bottom"
+  )
+
+p8 <- ggplot(result_all, aes(x = Mechanism, y = R2_O, fill = ImpMethod)) +
+  geom_col(position = "dodge", alpha = 0.7) +
+  scale_fill_manual(values = imp_color_map) +
+  geom_text(aes(label = round(R2_O, 3)),
+            position = position_dodge(width = 0.9), vjust = -0.4, size = 3) +
+  labs(
+    title = "R² of O_c Model",
+    y = "R²",
+    x = "Missing Mechanism",
+    fill = "Imputation Method"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "bottom"
+  )
+
+```
+
+#### 5.3.6 Combine and Display
+
+```{r Display}
+combined_LogY <- p5 / p7 +
+  plot_annotation(title = "LogY_c Model: Coefficient and R² Comparison") &
+  theme(plot.title = element_text(face = "bold", size = 16))
+
+combined_Oc <- p6 / p8 +
+  plot_annotation(title = "O_c Model: Coefficient and R² Comparison") &
+  theme(plot.title = element_text(face = "bold", size = 16))
+
+# Show plots in viewer
+combined_LogY
+combined_Oc
+```
+
+## 6 Poster
+
+![](images/HKUSRP_Poster_Murphy.png)
